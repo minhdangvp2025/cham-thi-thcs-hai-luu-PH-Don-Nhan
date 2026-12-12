@@ -98,12 +98,9 @@ def sap_xep_4_goc_tu_giac(pts):
 def lam_net_kieu_camscanner(image_bgr):
     """Khử bóng đổ điện thoại và làm trắng nền giấy giống chế độ Magic Color của CamScanner"""
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
-    # Ước lượng nền chiếu sáng bằng kernel lớn để loại bỏ bóng tay/điện thoại
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (35, 35))
     bg = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, kernel)
-    # Chia ảnh gốc cho nền -> Giấy trắng tinh, nét chữ & bút chì đen sắc nét
     clean_gray = cv2.divide(gray, bg, scale=255)
-    # Tăng tương phản nhẹ để giữ trọn chi tiết ô tô
     clean_gray = np.clip((clean_gray.astype(np.float32) - 15) * 1.12, 0, 255).astype(np.uint8)
     clean_bgr = cv2.cvtColor(clean_gray, cv2.COLOR_GRAY2BGR)
     return clean_gray, clean_bgr
@@ -116,7 +113,6 @@ def tim_khung_to_giay_camscanner(image_bgr):
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (7, 7), 0)
 
-    # Dùng Canny kết hợp đóng khe hở viền giấy
     edged = cv2.Canny(blur, 40, 150)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
     edged = cv2.dilate(edged, kernel, iterations=2)
@@ -155,14 +151,10 @@ def tim_4_goc_o_vuong_den(pts, w_img, h_img):
 
 def can_chinh_phieu_camscanner(image_bgr):
     """Quy trình quét 2 lớp: Cắt viền giấy CamScanner -> Khóa 4 ô vuông đen -> Khử bóng làm nét"""
-    # Bước 1: Cắt khung tờ giấy khỏi mặt bàn
     paper_img, tim_thay_giay = tim_khung_to_giay_camscanner(image_bgr)
-
-    # Bước 2: Khử bóng đổ và làm trắng nền giấy
     clean_gray, clean_bgr = lam_net_kieu_camscanner(paper_img)
     _, thresh = cv2.threshold(clean_gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
 
-    # Bước 3: Khóa chuẩn 4 ô vuông đen định vị trên mặt phiếu
     contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     h_img, w_img = clean_gray.shape
     min_area = (w_img * h_img) * 0.00012
@@ -233,3 +225,8 @@ def quet_luoi_va_lay_tam(thresh_img, x_start, y_start, w_box, h_box, rows, cols,
 def doc_nhanh_sbd_made_va_scan(image_bgr, do_nhay=0.52):
     thresh, scan_img, da_can_chinh = can_chinh_phieu_camscanner(image_bgr)
     sbd_grid, _ = quet_luoi_va_lay_tam(thresh, 735, 215, 235, 290, 10, 9, do_nhay)
+    sbd = "".join([str([r for r in range(10) if c in sbd_grid[r]][0])
+                   if len([r for r in range(10) if c in sbd_grid[r]]) == 1 else "?" for c in range(9)])
+
+    made_grid, _ = quet_luoi_va_lay_tam(thresh, 995, 215, 110, 290, 10, 4, do_nhay)
+    ma_de = "".join([str([r for r in range(10) if c in made_grid[r]][0])
