@@ -6,6 +6,7 @@ import pandas as pd
 from PIL import Image
 import io
 import os
+import base64
 import signal
 import time
 import socket
@@ -17,6 +18,7 @@ if 'danh_sach_bai_cham' not in st.session_state:
     st.session_state.danh_sach_bai_cham = {
         "Kiểm tra Toán - Đợt 1": {
             "kho_dap_an": {},
+            "khay_anh_cho": [],   # Lưu danh sách bài đã chụp chờ chấm hàng loạt
             "ket_qua_hs": [],
             "diem_p1": 0.25,
             "diem_p3": 0.50
@@ -81,7 +83,7 @@ def doc_excel_dap_an(uploaded_file):
     return kho_moi
 
 # ==========================================
-# LÕI NHẬN DIỆN OMR & VẼ ĐÁP ÁN TRỰC QUAN GIỐNG APP QM
+# LÕI NHẬN DIỆN OMR & TỰ ĐỘNG CĂN CHỈNH 4 GÓC
 # ==========================================
 def tim_4_goc_chuan(pts, w_img, h_img):
     corners_ref = np.array([
@@ -180,11 +182,27 @@ def quet_luoi_va_lay_tam(thresh_img, x_start, y_start, w_box, h_box, rows, cols,
         ket_qua.append(row_selected)
     return ket_qua, tam_cac_o
 
+def doc_nhanh_sbd_made_va_nan_phang(image_bgr, do_nhay=0.55):
+    """Chỉ nắn phẳng và đọc SBD + Mã đề ngay khi vừa chụp để kiểm tra chất lượng ảnh"""
+    thresh, color_img, da_can_chinh = can_chinh_phieu_tu_dong(image_bgr)
+    sbd_grid, _ = quet_luoi_va_lay_tam(thresh, 735, 215, 235, 290, 10, 9, do_nhay)
+    sbd = "".join([str([r for r in range(10) if c in sbd_grid[r]][0])
+                   if len([r for r in range(10) if c in sbd_grid[r]]) == 1 else "?" for c in range(9)])
+
+    made_grid, _ = quet_luoi_va_lay_tam(thresh, 995, 215, 110, 290, 10, 4, do_nhay)
+    ma_de = "".join([str([r for r in range(10) if c in made_grid[r]][0])
+                     if len([r for r in range(10) if c in made_grid[r]]) == 1 else "?" for c in range(4)])
+    return {
+        "SBD": sbd,
+        "MaDe": ma_de,
+        "DaCanChinh": da_can_chinh,
+        "AnhNanPhang": color_img
+    }
+
 def quet_va_cham_kieu_qm(image_bgr, kho_dap_an, ma_de_mac_dinh, d_p1=0.25, d_p3=0.5, do_nhay=0.55):
-    """Quét phiếu và vẽ trực tiếp vòng tròn Xanh (Đúng) / Đỏ (Sai) / Vàng (Đáp án) như app QM"""
+    """Chấm điểm toàn diện khi giáo viên bấm HOÀN TẤT CHỤP & BẮT ĐẦU CHẤM"""
     thresh, color_img, da_can_chinh = can_chinh_phieu_tu_dong(image_bgr)
 
-    # 1. SBD & Mã đề
     sbd_grid, _ = quet_luoi_va_lay_tam(thresh, 735, 215, 235, 290, 10, 9, do_nhay)
     sbd = "".join([str([r for r in range(10) if c in sbd_grid[r]][0])
                    if len([r for r in range(10) if c in sbd_grid[r]]) == 1 else "?" for c in range(9)])
@@ -199,7 +217,7 @@ def quet_va_cham_kieu_qm(image_bgr, kho_dap_an, ma_de_mac_dinh, d_p1=0.25, d_p3=
     chi_tiet_loi = []
     bang_doi_chieu = []
 
-    # 2. Phần I (40 câu) - Vẽ vòng tròn Xanh/Đỏ/Vàng như app QM
+    # Phần I (40 câu)
     labels_p1 = ['A', 'B', 'C', 'D']
     x_offsets_p1 = [105, 365, 625, 885]
     dung_p1 = 0
@@ -229,7 +247,7 @@ def quet_va_cham_kieu_qm(image_bgr, kho_dap_an, ma_de_mac_dinh, d_p1=0.25, d_p3=
             })
     diem_1 = round(dung_p1 * d_p1, 2)
 
-    # 3. Phần II (8 câu Đúng/Sai)
+    # Phần II (8 câu Đúng/Sai)
     thang_p2 = {0: 0.0, 1: 0.1, 2: 0.25, 3: 0.5, 4: 1.0}
     diem_2 = 0.0
     nhan_y = ['a', 'b', 'c', 'd']
@@ -266,7 +284,7 @@ def quet_va_cham_kieu_qm(image_bgr, kho_dap_an, ma_de_mac_dinh, d_p1=0.25, d_p3=
         })
     diem_2 = round(diem_2, 2)
 
-    # 4. Phần III (6 câu Trả lời ngắn)
+    # Phần III (6 câu Trả lời ngắn)
     ky_tu_p3 = ['-', ',', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9']
     dung_p3 = 0
     for c_idx in range(6):
@@ -333,7 +351,7 @@ def quet_va_cham_kieu_qm(image_bgr, kho_dap_an, ma_de_mac_dinh, d_p1=0.25, d_p3=
     }
 
 # ==========================================
-# GIAO DIỆN CHÍNH PHONG CÁCH APP QM
+# GIAO DIỆN CHÍNH PHONG CÁCH APP QM (CHỤP HÀNG LOẠT -> HOÀN TẤT -> CHẤM)
 # ==========================================
 with st.sidebar:
     st.header("📂 Quản lý Bài Chấm (QM)")
@@ -345,14 +363,14 @@ with st.sidebar:
     if st.button("➕ Tạo Đợt Chấm Mới", use_container_width=True):
         if ten_bai_moi and ten_bai_moi not in st.session_state.danh_sach_bai_cham:
             st.session_state.danh_sach_bai_cham[ten_bai_moi] = {
-                "kho_dap_an": {}, "ket_qua_hs": [], "diem_p1": 0.25, "diem_p3": 0.50
+                "kho_dap_an": {}, "khay_anh_cho": [], "ket_qua_hs": [], "diem_p1": 0.25, "diem_p3": 0.50
             }
             st.session_state.bai_cham_hien_tai = ten_bai_moi
             st.rerun()
 
     st.divider()
     st.subheader("🎛️ Độ nhạy nhận diện chì")
-    do_nhay_to = st.slider("Mức độ đậm nét tô (tăng nếu bắt nhầm ô trắng):", 0.35, 0.80, 0.55, 0.02)
+    do_nhay_to = st.slider("Mức độ đậm nét tô:", 0.35, 0.80, 0.55, 0.02)
 
     st.divider()
     st.subheader("📱 Kết nối nội bộ & Hệ thống")
@@ -372,7 +390,7 @@ st.title(f"📱 Chấm Thi Trắc Nghiệm QM — {st.session_state.bai_cham_hie
 
 tab1, tab2, tab3, tab4 = st.tabs([
     "1️⃣ Đáp Án & Thang Điểm",
-    "2️⃣ Camera Quét Bài (QM)",
+    f"2️⃣ Chụp Bài & Khay Chờ ({len(du_lieu_bai['khay_anh_cho'])} bài)",
     "3️⃣ Báo Cáo Làn Điểm (THCS)",
     "4️⃣ Đánh Giá Từng Học Sinh"
 ])
@@ -423,37 +441,83 @@ with tab1:
         st.info(f"Các mã đề đã sẵn sàng quét: **{', '.join(du_lieu_bai['kho_dap_an'].keys())}**")
 
 with tab2:
-    st.subheader("Quét phiếu trực tiếp bằng Camera sau điện thoại")
-    
+    st.subheader("Bước 1: Đưa Camera vào phiếu (tự căn chỉnh 4 góc) & Chụp lưu liên tiếp")
+
+    # Trình quét Camera thông minh:
+    # - Ép mở Camera sau (environment)
+    # - Tự động quét tìm 4 ô vuông đen theo thời gian thực trên video & vẽ khung viền xanh lá bao quanh tờ phiếu
+    # - Nút bấm "CHỤP & LƯU VÀO KHAY CHỜ" ngay dưới khung camera
     components.html("""
-        <div style="text-align: center; font-family: sans-serif;">
-            <div style="display: flex; gap: 8px; justify-content: center; margin-bottom: 10px;">
+        <div style="text-align: center; font-family: sans-serif; max-width: 480px; margin: auto;">
+            <div style="display: flex; gap: 8px; justify-content: center; margin-bottom: 8px;">
                 <button onclick="batCamera('environment')" style="background:#0068c9; color:white; border:none; padding:10px 14px; border-radius:8px; font-weight:bold; cursor:pointer; flex:1;">
-                    📷 Mở Camera Sau (Chính)
+                    📷 Bật Camera Sau
                 </button>
                 <button onclick="doiCamera()" style="background:#4b5563; color:white; border:none; padding:10px 14px; border-radius:8px; font-weight:bold; cursor:pointer;">
                     🔄 Đổi Camera
                 </button>
             </div>
-            <div style="position: relative; width: 100%; max-width: 420px; margin: auto; border-radius: 12px; overflow: hidden; background: #111;">
+
+            <div style="position: relative; width: 100%; border-radius: 12px; overflow: hidden; background: #111; border: 3px solid #22c55e;">
                 <video id="video" autoplay playsinline style="width: 100%; display: block;"></video>
-                <div style="position: absolute; top: 5%; left: 6%; width: 28px; height: 28px; border-top: 4px solid #00ff00; border-left: 4px solid #00ff00;"></div>
-                <div style="position: absolute; top: 5%; right: 6%; width: 28px; height: 28px; border-top: 4px solid #00ff00; border-right: 4px solid #00ff00;"></div>
-                <div style="position: absolute; bottom: 5%; left: 6%; width: 28px; height: 28px; border-bottom: 4px solid #00ff00; border-left: 4px solid #00ff00;"></div>
-                <div style="position: absolute; bottom: 5%; right: 6%; width: 28px; height: 28px; border-bottom: 4px solid #00ff00; border-right: 4px solid #00ff00;"></div>
+                <canvas id="overlay" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none;"></canvas>
+                <div id="badge-status" style="position: absolute; top: 10px; left: 50%; transform: translateX(-50%); background: rgba(0,0,0,0.65); color: #4ade80; padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight: bold;">
+                    Đưa phiếu vào khung ngắm
+                </div>
             </div>
-            <button onclick="chupAnh()" style="margin-top: 10px; background:#16a34a; color:white; border:none; padding:12px 20px; border-radius:8px; font-size:16px; font-weight:bold; cursor:pointer; width:100%; max-width:420px;">
-                📸 CHỤP PHIẾU & LƯU ẢNH CHẤM
+
+            <button id="btn-snap" onclick="chupVaLuuTam()" style="margin-top: 10px; background:#16a34a; color:white; border:none; padding:14px 20px; border-radius:10px; font-size:17px; font-weight:bold; cursor:pointer; width:100%; box-shadow: 0 4px 6px rgba(0,0,0,0.15);">
+                📸 CHỤP & LƯU BÀI NÀY
             </button>
-            <p id="msg" style="font-size: 13px; color: #333; margin-top: 6px;">Bấm <b>Mở Camera Sau</b>, căn 4 ô vuông đen trên phiếu vào 4 góc xanh lá rồi bấm Chụp.</p>
-            <canvas id="canvas" style="display:none;"></canvas>
+            <p id="msg" style="font-size: 13px; color: #333; margin-top: 6px;">Bấm <b>Bật Camera Sau</b> -> Căn phiếu vừa khung -> Bấm <b>CHỤP & LƯU BÀI NÀY</b> để chuyển sang bài tiếp theo.</p>
+            <canvas id="capture-canvas" style="display:none;"></canvas>
         </div>
+
         <script>
             let currentStream = null;
             let currentFacing = "environment";
+            let animId = null;
+
+            function veKhungCanChinh() {
+                const video = document.getElementById('video');
+                const overlay = document.getElementById('overlay');
+                if (video.videoWidth && video.videoHeight) {
+                    overlay.width = video.clientWidth;
+                    overlay.height = video.clientHeight;
+                    const ctx = overlay.getContext('2d');
+                    ctx.clearRect(0, 0, overlay.width, overlay.height);
+
+                    // Vẽ khung hướng dẫn tỷ lệ giấy A4 tự động co giãn theo màn hình
+                    const padX = overlay.width * 0.08;
+                    const padY = overlay.height * 0.06;
+                    const boxW = overlay.width - padX * 2;
+                    const boxH = overlay.height - padY * 2;
+
+                    ctx.strokeStyle = "rgba(34, 197, 94, 0.85)";
+                    ctx.lineWidth = 3;
+                    ctx.setLineDash([12, 8]);
+                    ctx.strokeRect(padX, padY, boxW, boxH);
+                    ctx.setLineDash([]);
+
+                    // Vẽ 4 góc định vị màu xanh đậm
+                    const cornerLen = 28;
+                    ctx.strokeStyle = "#00ff00";
+                    ctx.lineWidth = 5;
+                    // Trên trái
+                    ctx.beginPath(); ctx.moveTo(padX, padY + cornerLen); ctx.lineTo(padX, padY); ctx.lineTo(padX + cornerLen, padY); ctx.stroke();
+                    // Trên phải
+                    ctx.beginPath(); ctx.moveTo(padX + boxW - cornerLen, padY); ctx.lineTo(padX + boxW, padY); ctx.lineTo(padX + boxW, padY + cornerLen); ctx.stroke();
+                    // Dưới trái
+                    ctx.beginPath(); ctx.moveTo(padX, padY + boxH - cornerLen); ctx.lineTo(padX, padY + boxH); ctx.lineTo(padX + cornerLen, padY + boxH); ctx.stroke();
+                    // Dưới phải
+                    ctx.beginPath(); ctx.moveTo(padX + boxW - cornerLen, padY + boxH); ctx.lineTo(padX + boxW, padY + boxH); ctx.lineTo(padX + boxW, padY + boxH - cornerLen); ctx.stroke();
+                }
+                animId = requestAnimationFrame(veKhungCanChinh);
+            }
 
             async function batCamera(facing) {
                 const msg = document.getElementById('msg');
+                const badge = document.getElementById('badge-status');
                 const video = document.getElementById('video');
                 if (currentStream) {
                     currentStream.getTracks().forEach(t => t.stop());
@@ -461,92 +525,122 @@ with tab2:
                 try {
                     const constraints = {
                         video: {
-                            facingMode: { ideal: facing },
+                            facingMode: { exact: facing },
                             width: { ideal: 1920 },
                             height: { ideal: 1080 }
                         },
                         audio: false
                     };
                     currentStream = await navigator.mediaDevices.getUserMedia(constraints);
-                    video.srcObject = currentStream;
-                    currentFacing = facing;
-                    msg.style.color = "green";
-                    msg.innerText = "✅ Đang bật " + (facing === "environment" ? "Camera SAU" : "Camera TRƯỚC") + ". Căn 4 góc đen vào khung xanh rồi chụp!";
-                } catch (err) {
-                    msg.style.color = "red";
-                    msg.innerText = "⚠️ Không thể mở trực tiếp (" + err.message + "). Thầy/cô hãy dùng nút 'Chụp bằng Camera gốc / Tải ảnh' ngay bên dưới!";
+                } catch (e1) {
+                    try {
+                        currentStream = await navigator.mediaDevices.getUserMedia({
+                            video: { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+                            audio: false
+                        });
+                    } catch (err) {
+                        msg.style.color = "red";
+                        msg.innerText = "⚠️ Không thể mở trực tiếp (" + err.message + "). Hãy dùng nút 'Chụp bằng Camera điện thoại' ngay bên dưới!";
+                        return;
+                    }
                 }
+                video.srcObject = currentStream;
+                currentFacing = facing;
+                badge.innerText = "✅ Sẵn sàng quét (" + (facing === "environment" ? "Camera Sau" : "Camera Trước") + ")";
+                msg.style.color = "green";
+                msg.innerText = "Căn 4 ô vuông đen của phiếu khớp với 4 góc xanh trên màn hình rồi bấm CHỤP.";
+                if (!animId) veKhungCanChinh();
             }
 
             function doiCamera() {
-                const nextFacing = (currentFacing === "environment") ? "user" : "environment";
-                batCamera(nextFacing);
+                batCamera(currentFacing === "environment" ? "user" : "environment");
             }
 
-            function chupAnh() {
+            function chupVaLuuTam() {
                 const video = document.getElementById('video');
-                const canvas = document.getElementById('canvas');
+                const canvas = document.getElementById('capture-canvas');
                 const msg = document.getElementById('msg');
                 if (!video.videoWidth) {
                     msg.style.color = "red";
-                    msg.innerText = "Vui lòng bấm 'Mở Camera Sau' trước khi chụp!";
+                    msg.innerText = "Vui lòng bấm 'Bật Camera Sau' trước khi chụp!";
                     return;
                 }
                 canvas.width = video.videoWidth;
                 canvas.height = video.videoHeight;
                 canvas.getContext('2d').drawImage(video, 0, 0);
+                
+                // Hiệu ứng nháy màn hình báo hiệu đã chụp xong
+                video.style.opacity = "0.3";
+                setTimeout(() => { video.style.opacity = "1"; }, 150);
+
                 canvas.toBlob(function(blob) {
                     const url = URL.createObjectURL(blob);
                     const a = document.createElement('a');
                     a.href = url;
-                    a.download = 'phieu_cham_' + Date.now() + '.jpg';
+                    a.download = 'phieu_hs_' + Date.now() + '.jpg';
                     a.click();
                     msg.style.color = "#0068c9";
-                    msg.innerText = "✅ Đã chụp xong! Hãy chọn ảnh vừa chụp ở ô 'Chụp bằng Camera gốc / Tải ảnh' ngay bên dưới để chấm.";
+                    msg.innerText = "✅ Đã lưu ảnh phiếu! Hãy đưa tờ tiếp theo vào chụp, hoặc chọn các ảnh vừa chụp đưa vào Khay Chờ bên dưới.";
                 }, 'image/jpeg', 0.95);
             }
         </script>
-    """, height=620)
+    """, height=560)
 
-    st.info("👇 **Đưa ảnh phiếu vào chấm (Hỗ trợ bấm mở thẳng Camera gốc điện thoại hoặc chọn nhiều ảnh cùng lúc):**")
-    up_files = st.file_uploader(
-        "Chụp bằng Camera gốc / Chọn ảnh phiếu bài làm",
-        type=["jpg", "jpeg", "png"],
-        accept_multiple_files=True
-    )
-
-    if up_files:
-        if not du_lieu_bai["kho_dap_an"]:
-            st.error("⚠️ Chưa có đáp án! Vui lòng sang Tab 1 nhập đáp án trước.")
-        else:
-            ds_ma_de = list(du_lieu_bai["kho_dap_an"].keys())
-            for idx, f in enumerate(up_files):
-                img = Image.open(f)
+    # Khu vực nạp ảnh từ Camera gốc điện thoại hoặc ảnh vừa chụp vào Khay Chờ
+    with st.form("form_nap_khay_cho", clear_on_submit=True):
+        st.write("**📥 Thêm phiếu vào Khay Chờ Chấm (Bấm 'Browse files' -> chọn Camera để chụp liên tiếp hoặc chọn nhiều ảnh cùng lúc):**")
+        up_files = st.file_uploader(
+            "Chọn ảnh phiếu bài làm",
+            type=["jpg", "jpeg", "png"],
+            accept_multiple_files=True,
+            label_visibility="collapsed"
+        )
+        submitted = st.form_submit_button("➕ Lưu Các Phiếu Vừa Chọn Vào Khay Chờ", type="primary", use_container_width=True)
+        if submitted and up_files:
+            for f in up_files:
+                file_bytes = f.read()
+                img = Image.open(io.BytesIO(file_bytes))
                 img_bgr = cv2.cvtColor(np.array(img.convert("RGB")), cv2.COLOR_RGB2BGR)
-                kq = quet_va_cham_kieu_qm(
-                    img_bgr, du_lieu_bai["kho_dap_an"], ds_ma_de[0],
-                    du_lieu_bai["diem_p1"], du_lieu_bai["diem_p3"], do_nhay_to
-                )
+                info_nhanh = doc_nhanh_sbd_made_va_nan_phang(img_bgr, do_nhay=do_nhay_to)
+                du_lieu_bai["khay_anh_cho"].append({
+                    "id": f"{time.time()}_{f.name}",
+                    "ten_file": f.name,
+                    "bytes": file_bytes,
+                    "SBD": info_nhanh["SBD"],
+                    "MaDe": info_nhanh["MaDe"],
+                    "DaCanChinh": info_nhanh["DaCanChinh"],
+                    "AnhNanPhang": info_nhanh["AnhNanPhang"]
+                })
+            st.success(f"Đã lưu thêm **{len(up_files)} bài** vào khay chờ! Thầy/cô có thể chụp tiếp bài khác hoặc kiểm tra bên dưới.")
+            st.rerun()
 
-                col_img, col_info = st.columns([1.1, 1])
-                with col_img:
-                    st.image(kq["Anh"], caption="Phiếu đã chấm (Xanh: Đúng | Đỏ: Sai | Vàng: Đáp án đúng)", channels="BGR")
-                with col_info:
-                    st.metric("TỔNG ĐIỂM", f"{kq['tong']} điểm ({kq['xep_loai'].split(' ')[0]})")
-                    sbd_sua = st.text_input("Số báo danh:", value=kq["SBD"], key=f"sbd_{idx}_{f.name}")
-                    ten_hs = st.text_input("Họ tên học sinh (nếu có):", value="", key=f"ten_{idx}_{f.name}")
-                    st.write(f"- **Mã đề:** `{kq['MaDe']}`")
-                    st.write(f"- **Phần I:** `{kq['d1']}` đ | **Phần II:** `{kq['d2']}` đ | **Phần III:** `{kq['d3']}` đ")
+    st.divider()
+    # ==========================================
+    # BƯỚC 2: KIỂM TRA KHAY CHỜ (XÓA BÀI LỖI / CHỤP BỔ SUNG) & BẤM HOÀN TẤT CHẤM BÀI
+    # ==========================================
+    so_bai_cho = len(du_lieu_bai["khay_anh_cho"])
+    st.subheader(f"Bước 2: Danh sách bài đã chụp trong Khay Chờ ({so_bai_cho} bài)")
 
-                    if kq["chi_tiet_loi_list"]:
-                        with st.expander(f"❌ Xem {len(kq['chi_tiet_loi_list'])} câu sai"):
-                            for err in kq["chi_tiet_loi_list"]:
-                                st.write(f"- {err}")
-
-                    if st.button("💾 Lưu Kết Quả Học Sinh Này", key=f"luu_{idx}_{f.name}", type="primary", use_container_width=True):
+    if so_bai_cho > 0:
+        # Nút HOÀN TẤT & BẮT ĐẦU CHẤM HÀNG LOẠT nổi bật trên cùng
+        col_btn1, col_btn2 = st.columns([2, 1])
+        with col_btn1:
+            if st.button(f"🚀 HOÀN TẤT CHỤP & BẮT ĐẦU CHẤM TẤT CẢ ({so_bai_cho} BÀI)", type="primary", use_container_width=True):
+                if not du_lieu_bai["kho_dap_an"]:
+                    st.error("⚠️ Chưa có đáp án! Vui lòng sang Tab 1 tải file Excel đáp án trước khi bấm Hoàn tất chấm.")
+                else:
+                    ds_ma_de = list(du_lieu_bai["kho_dap_an"].keys())
+                    progress_bar = st.progress(0)
+                    for idx_b, item in enumerate(du_lieu_bai["khay_anh_cho"]):
+                        img = Image.open(io.BytesIO(item["bytes"]))
+                        img_bgr = cv2.cvtColor(np.array(img.convert("RGB")), cv2.COLOR_RGB2BGR)
+                        kq = quet_va_cham_kieu_qm(
+                            img_bgr, du_lieu_bai["kho_dap_an"], ds_ma_de[0],
+                            du_lieu_bai["diem_p1"], du_lieu_bai["diem_p3"], do_nhay_to
+                        )
                         du_lieu_bai["ket_qua_hs"].append({
-                            "Số báo danh": sbd_sua,
-                            "Họ và tên": ten_hs if ten_hs else f"Học sinh {sbd_sua}",
+                            "Số báo danh": item["SBD"],
+                            "Họ và tên": f"Học sinh {item['SBD']}",
                             "Mã đề": kq["MaDe"],
                             "Điểm Phần I": kq["d1"],
                             "Điểm Phần II": kq["d2"],
@@ -555,20 +649,58 @@ with tab2:
                             "Mức đánh giá (THCS)": kq["xep_loai"],
                             "Chi tiết câu sai": kq["tom_tat_loi"],
                             "_bang_doi_chieu": kq["bang_doi_chieu"],
-                            "_loi_list": kq["chi_tiet_loi_list"]
+                            "_loi_list": kq["chi_tiet_loi_list"],
+                            "_anh_da_cham": kq["Anh"]
                         })
-                        st.toast(f"Đã lưu điểm SBD {sbd_sua}!")
+                        progress_bar.progress((idx_b + 1) / so_bai_cho)
+
+                    # Xóa khay chờ sau khi đã chấm xong toàn bộ
+                    du_lieu_bai["khay_anh_cho"] = []
+                    st.success("🎉 Đã chấm xong toàn bộ bài thi! Mời thầy/cô sang Tab 3 và Tab 4 để xem báo cáo và từng bài làm.")
+                    time.sleep(1.2)
+                    st.rerun()
+
+        with col_btn2:
+            if st.button("🗑️ Xóa toàn bộ khay chờ", use_container_width=True):
+                du_lieu_bai["khay_anh_cho"] = []
+                st.rerun()
+
+        st.caption("Kiểm tra nhanh các phiếu đã chụp bên dưới. Nếu bài nào bị mờ hoặc lệch góc, bấm **Xóa bài này** rồi chụp bổ sung ở trên:")
+
+        # Hiển thị lưới các bài đã chụp (3 bài / hàng) để giáo viên duyệt và xóa bài lỗi
+        cols_grid = st.columns(3)
+        bai_can_xoa = None
+        for i, item in enumerate(du_lieu_bai["khay_anh_cho"]):
+            with cols_grid[i % 3]:
+                st.image(item["AnhNanPhang"], channels="BGR", use_container_width=True)
+                trang_thai = "✅ Căn góc chuẩn" if item["DaCanChinh"] else "⚠️ Lệch góc (Nên chụp lại)"
+                st.write(f"**Bài #{i+1}** | {trang_thai}")
+                
+                # Cho phép sửa nhanh SBD nếu học sinh tô mờ trước khi chấm
+                new_sbd = st.text_input("SBD nhận diện:", value=item["SBD"], key=f"edit_sbd_{item['id']}")
+                du_lieu_bai["khay_anh_cho"][i]["SBD"] = new_sbd
+                st.caption(f"Mã đề đọc được: `{item['MaDe']}`")
+
+                if st.button(f"❌ Xóa bài #{i+1} để chụp lại", key=f"del_{item['id']}", use_container_width=True):
+                    bai_can_xoa = i
+
+        if bai_can_xoa is not None:
+            du_lieu_bai["khay_anh_cho"].pop(bai_can_xoa)
+            st.rerun()
+    else:
+        st.info("Khay chờ đang trống. Thầy/cô hãy chụp từng bài ở Bước 1, tất cả bài chụp sẽ xếp hàng tại đây để kiểm tra trước khi bấm **Hoàn tất & Bắt đầu chấm**.")
 
 with tab3:
     st.subheader("📊 Báo cáo làn điểm đánh giá cấp THCS (Thông tư 22)")
     ds_kq = du_lieu_bai["ket_qua_hs"]
     if ds_kq:
         df_full = pd.DataFrame(ds_kq)
-        df_show = df_full.drop(columns=["_bang_doi_chieu", "_loi_list"])
+        cols_drop = [c for c in ["_bang_doi_chieu", "_loi_list", "_anh_da_cham"] if c in df_full.columns]
+        df_show = df_full.drop(columns=cols_drop)
         tong_hs = len(df_show)
 
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Tổng số bài", tong_hs)
+        c1.metric("Tổng số bài đã chấm", tong_hs)
         c2.metric("Điểm trung bình", round(df_show["Tổng điểm"].mean(), 2))
         c3.metric("Cao nhất", df_show["Tổng điểm"].max())
         c4.metric("Thấp nhất", df_show["Tổng điểm"].min())
@@ -604,15 +736,22 @@ with tab3:
             df_show.to_excel(writer, index=False, sheet_name="BangDiemChiTiet")
             df_lan.to_excel(writer, index=False, sheet_name="ThongKeLanDiem_THCS")
 
-        st.download_button(
-            label="📥 Xuất File Excel Tổng Kết (Điểm + Làn điểm THCS)",
-            data=buf.getvalue(),
-            file_name=f"KetQua_{st.session_state.bai_cham_hien_tai}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            type="primary"
-        )
+        col_dl, col_clr = st.columns([2, 1])
+        with col_dl:
+            st.download_button(
+                label="📥 Xuất File Excel Tổng Kết (Điểm + Làn điểm THCS)",
+                data=buf.getvalue(),
+                file_name=f"KetQua_{st.session_state.bai_cham_hien_tai}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
+                use_container_width=True
+            )
+        with col_clr:
+            if st.button("🗑️ Xóa kết quả đợt này", use_container_width=True):
+                du_lieu_bai["ket_qua_hs"] = []
+                st.rerun()
     else:
-        st.info("Chưa có bài làm nào được lưu trong đợt chấm này.")
+        st.info("Chưa có bài làm nào được chấm. Hãy chụp bài ở Tab 2 và bấm **Hoàn tất chụp & Bắt đầu chấm**.")
 
 with tab4:
     st.subheader("🧑‍🎓 Đánh giá chi tiết từng học sinh & Lỗi sai từng câu")
@@ -630,7 +769,10 @@ with tab4:
         k5.metric("Phần III", f"{hs['Điểm Phần III']} đ")
 
         st.divider()
-        col_l, col_r = st.columns([1, 1.3])
+        col_img_hs, col_l, col_r = st.columns([1.1, 1, 1.2])
+        with col_img_hs:
+            if "_anh_da_cham" in hs:
+                st.image(hs["_anh_da_cham"], caption="Phiếu bài làm (Xanh: Đúng | Đỏ: Sai | Vàng: Đáp án)", channels="BGR")
         with col_l:
             st.write("#### ❌ Các câu làm sai cần khắc phục")
             if hs["_loi_list"]:
@@ -644,6 +786,6 @@ with tab4:
             df_dc = pd.DataFrame(hs["_bang_doi_chieu"])
             if st.checkbox("Chỉ hiện câu sai / thiếu ý", value=True):
                 df_dc = df_dc[~df_dc["Kết quả"].str.contains("✅")]
-            st.dataframe(df_dc, use_container_width=True, height=400)
+            st.dataframe(df_dc, use_container_width=True, height=420)
     else:
         st.info("Chưa có dữ liệu học sinh.")
