@@ -5,3 +5,4 @@ pandas
 pillow
 openpyxl
 qrcode
+pymupdf

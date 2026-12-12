@@ -1,31 +1,40 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import cv2
 import numpy as np
 import pandas as pd
 from PIL import Image
 import io
 import os
+import base64
 import signal
 import time
 import socket
 import qrcode
+import hashlib
+import fitz  # PyMuPDF - đọc siêu tốc file PDF nhiều trang (1000+ trang)
 
-st.set_page_config(page_title="Chấm Thi Trắc Nghiệm QM - Phú Thọ", page_icon="📱", layout="wide")
+st.set_page_config(page_title="Hệ Thống Quét & Chấm Thi Trực Tiếp (1000+ Bài) - Phú Thọ", page_icon="📱", layout="wide")
 
+# Khởi tạo trạng thái lưu trữ
 if 'danh_sach_bai_cham' not in st.session_state:
     st.session_state.danh_sach_bai_cham = {
-        "Kiểm tra Toán - Đợt 1": {
+        "Kỳ thi Toán - Đợt 1": {
             "kho_dap_an": {},
-            "khay_anh_cho": [],
+            "ds_thi_sinh": {},
             "ket_qua_hs": [],
             "diem_p1": 0.25,
             "diem_p3": 0.50
         }
     }
 if 'bai_cham_hien_tai' not in st.session_state:
-    st.session_state.bai_cham_hien_tai = "Kiểm tra Toán - Đợt 1"
+    st.session_state.bai_cham_hien_tai = "Kỳ thi Toán - Đợt 1"
 if 'last_cam_hash' not in st.session_state:
     st.session_state.last_cam_hash = ""
+if 'processed_hashes' not in st.session_state:
+    st.session_state.processed_hashes = set()
+if 'bai_vua_cham' not in st.session_state:
+    st.session_state.bai_vua_cham = None
 
 # ==========================================
 # HÀM HỖ TRỢ KẾT NỐI QR, EXCEL & HỆ THỐNG
@@ -64,6 +73,17 @@ def tao_file_excel_dap_an_mau():
         df.to_excel(writer, index=False, sheet_name="DapAn")
     return buf.getvalue()
 
+def tao_file_excel_thi_sinh_mau():
+    df = pd.DataFrame([
+        {"SBD": "000000101", "HoTen": "Nguyễn Văn An", "Lop": "9A1"},
+        {"SBD": "000000102", "HoTen": "Trần Thị Bình", "Lop": "9A1"},
+        {"SBD": "000000103", "HoTen": "Lê Hoàng Cường", "Lop": "9A2"}
+    ])
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="DanhSachThiSinh")
+    return buf.getvalue()
+
 def doc_excel_dap_an(uploaded_file):
     df = pd.read_excel(uploaded_file, dtype=str)
     df.columns = [str(c).strip() for c in df.columns]
@@ -82,21 +102,37 @@ def doc_excel_dap_an(uploaded_file):
         kho_moi[ma_de] = {"Phan1": p1, "Phan2": p2, "Phan3": p3}
     return kho_moi
 
+def doc_excel_thi_sinh(uploaded_file):
+    df = pd.read_excel(uploaded_file, dtype=str)
+    df.columns = [str(c).strip() for c in df.columns]
+    ds = {}
+    for _, row in df.iterrows():
+        sbd = str(row.get("SBD", "")).strip()
+        if not sbd or sbd.lower() == "nan":
+            continue
+        sbd_chuan = sbd.zfill(9) if sbd.isdigit() and len(sbd) < 9 else sbd
+        ho_ten = str(row.get("HoTen", "")).strip()
+        lop = str(row.get("Lop", "")).strip()
+        ds[sbd_chuan] = {
+            "HoTen": ho_ten if ho_ten.lower() != "nan" else "",
+            "Lop": lop if lop.lower() != "nan" else ""
+        }
+    return ds
+
 # ==========================================
-# BỘ XỬ LÝ ẢNH CHUẨN CAMSCANNER (KHỬ BÓNG + BẮT VIỀN 2 LỚP)
+# LÕI QUÉT CAMSCANNER 2 LỚP + CHẤM ĐIỂM TỨC THÌ (REAL-TIME)
 # ==========================================
 def sap_xep_4_goc_tu_giac(pts):
     rect = np.zeros((4, 2), dtype="float32")
     s = pts.sum(axis=1)
-    rect[0] = pts[np.argmin(s)]      # Trên - Trái
-    rect[2] = pts[np.argmax(s)]      # Dưới - Phải
+    rect[0] = pts[np.argmin(s)]
+    rect[2] = pts[np.argmax(s)]
     diff = np.diff(pts, axis=1)
-    rect[1] = pts[np.argmin(diff)]   # Trên - Phải
-    rect[3] = pts[np.argmax(diff)]   # Dưới - Trái
+    rect[1] = pts[np.argmin(diff)]
+    rect[3] = pts[np.argmax(diff)]
     return rect
 
 def lam_net_kieu_camscanner(image_bgr):
-    """Khử bóng đổ điện thoại và làm trắng nền giấy giống chế độ Magic Color của CamScanner"""
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (35, 35))
     bg = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, kernel)
@@ -106,7 +142,6 @@ def lam_net_kieu_camscanner(image_bgr):
     return clean_gray, clean_bgr
 
 def tim_khung_to_giay_camscanner(image_bgr):
-    """Lớp 1: Tìm 4 góc mép ngoài của tờ giấy A4 trên nền bàn (giống CamScanner)"""
     h, w = image_bgr.shape[:2]
     scale = 800.0 / max(h, w)
     small = cv2.resize(image_bgr, (int(w * scale), int(h * scale)))
@@ -150,7 +185,6 @@ def tim_4_goc_o_vuong_den(pts, w_img, h_img):
     return rect
 
 def can_chinh_phieu_camscanner(image_bgr):
-    """Quy trình quét 2 lớp: Cắt viền giấy CamScanner -> Khóa 4 ô vuông đen -> Khử bóng làm nét"""
     paper_img, tim_thay_giay = tim_khung_to_giay_camscanner(image_bgr)
     clean_gray, clean_bgr = lam_net_kieu_camscanner(paper_img)
     _, thresh = cv2.threshold(clean_gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
@@ -192,9 +226,6 @@ def can_chinh_phieu_camscanner(image_bgr):
     _, warped_thresh = cv2.threshold(warped_gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
     return warped_thresh, warped_color, (da_khoa_4_goc or tim_thay_giay)
 
-# ==========================================
-# HÀM ĐỌC LƯỚI OMR & CHẤM ĐIỂM
-# ==========================================
 def quet_luoi_va_lay_tam(thresh_img, x_start, y_start, w_box, h_box, rows, cols, nguong_to=0.52):
     cell_w = w_box / cols
     cell_h = h_box / rows
@@ -232,36 +263,31 @@ def doc_chuoi_theo_cot(grid, so_cot):
             ket_qua += "?"
     return ket_qua
 
-def doc_nhanh_sbd_made_va_scan(image_bgr, do_nhay=0.52):
-    thresh, scan_img, da_can_chinh = can_chinh_phieu_camscanner(image_bgr)
-    sbd_grid, _ = quet_luoi_va_lay_tam(thresh, 735, 215, 235, 290, 10, 9, do_nhay)
-    sbd = doc_chuoi_theo_cot(sbd_grid, 9)
-
-    made_grid, _ = quet_luoi_va_lay_tam(thresh, 995, 215, 110, 290, 10, 4, do_nhay)
-    ma_de = doc_chuoi_theo_cot(made_grid, 4)
-    return {
-        "SBD": sbd,
-        "MaDe": ma_de,
-        "DaCanChinh": da_can_chinh,
-        "AnhScan": scan_img
-    }
-
-def quet_va_cham_kieu_qm(image_bgr, kho_dap_an, ma_de_mac_dinh, d_p1=0.25, d_p3=0.5, do_nhay=0.52):
+def quet_va_cham_truc_tiep_1_buoc(image_bgr, kho_dap_an, ds_thi_sinh, d_p1=0.25, d_p3=0.5, do_nhay=0.52):
+    """Hàm hợp nhất: Quét CamScanner + Giải mã OMR + Chấm điểm ngay lập tức trong 1 bước duy nhất"""
     thresh, color_img, da_can_chinh = can_chinh_phieu_camscanner(image_bgr)
 
+    # 1. Đọc SBD & Mã đề
     sbd_grid, _ = quet_luoi_va_lay_tam(thresh, 735, 215, 235, 290, 10, 9, do_nhay)
     sbd = doc_chuoi_theo_cot(sbd_grid, 9)
 
     made_grid, _ = quet_luoi_va_lay_tam(thresh, 995, 215, 110, 290, 10, 4, do_nhay)
     ma_de_doc = doc_chuoi_theo_cot(made_grid, 4)
 
-    ma_de_dung = ma_de_doc if ma_de_doc in kho_dap_an else ma_de_mac_dinh
+    ds_ma_de = list(kho_dap_an.keys())
+    ma_de_dung = ma_de_doc if ma_de_doc in kho_dap_an else ds_ma_de[0]
     da_chuan = kho_dap_an[ma_de_dung]
+
+    # Ghép họ tên & lớp nếu có danh sách thí sinh
+    info_ts = ds_thi_sinh.get(sbd, {})
+    ho_ten = info_ts.get("HoTen", "") if info_ts.get("HoTen") else f"Thí sinh {sbd}"
+    lop = info_ts.get("Lop", "")
 
     chi_tiet_loi = []
     bang_doi_chieu = []
+    cau_sai_ids = []
 
-    # Phần I (40 câu)
+    # 2. Phần I (40 câu)
     labels_p1 = ['A', 'B', 'C', 'D']
     x_offsets_p1 = [105, 365, 625, 885]
     dung_p1 = 0
@@ -283,6 +309,7 @@ def quet_va_cham_kieu_qm(image_bgr, kho_dap_an, ma_de_mac_dinh, d_p1=0.25, d_p3=
                 for c_sai in grid[r]:
                     cv2.circle(color_img, centers[(r, c_sai)], 14, (0, 0, 255), 3)
                 chi_tiet_loi.append(f"P1-Câu {cau_so} (Chọn: {hs if hs else 'Trống'} | Đúng: {chuan})")
+                cau_sai_ids.append(f"Phần I - Câu {cau_so}")
 
             bang_doi_chieu.append({
                 "Phần": "Phần I", "Câu": f"Câu {cau_so}",
@@ -291,7 +318,7 @@ def quet_va_cham_kieu_qm(image_bgr, kho_dap_an, ma_de_mac_dinh, d_p1=0.25, d_p3=
             })
     diem_1 = round(dung_p1 * d_p1, 2)
 
-    # Phần II (8 câu Đúng/Sai)
+    # 3. Phần II (8 câu Đúng/Sai)
     thang_p2 = {0: 0.0, 1: 0.1, 2: 0.25, 3: 0.5, 4: 1.0}
     diem_2 = 0.0
     nhan_y = ['a', 'b', 'c', 'd']
@@ -321,6 +348,7 @@ def quet_va_cham_kieu_qm(image_bgr, kho_dap_an, ma_de_mac_dinh, d_p1=0.25, d_p3=
         diem_2 += thang_p2[so_y_dung]
         if y_sai:
             chi_tiet_loi.append(f"P2-Câu {cau} sai ý: {', '.join(y_sai)}")
+            cau_sai_ids.append(f"Phần II - Câu {cau}")
         bang_doi_chieu.append({
             "Phần": "Phần II", "Câu": f"Câu {cau}",
             "HS trả lời": ds_hs_str, "Đáp án đúng": "".join(ds_chuan),
@@ -328,7 +356,7 @@ def quet_va_cham_kieu_qm(image_bgr, kho_dap_an, ma_de_mac_dinh, d_p1=0.25, d_p3=
         })
     diem_2 = round(diem_2, 2)
 
-    # Phần III (6 câu Trả lời ngắn)
+    # 4. Phần III (6 câu Trả lời ngắn)
     ky_tu_p3 = ['-', ',', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9']
     dung_p3 = 0
     for c_idx in range(6):
@@ -353,6 +381,7 @@ def quet_va_cham_kieu_qm(image_bgr, kho_dap_an, ma_de_mac_dinh, d_p1=0.25, d_p3=
             dung_p3 += 1
         else:
             chi_tiet_loi.append(f"P3-Câu {cau} (Ghi: {chuoi if chuoi else 'Trống'} | Đúng: {val_chuan})")
+            cau_sai_ids.append(f"Phần III - Câu {cau}")
 
         for r in range(12):
             for col in grid[r]:
@@ -367,12 +396,26 @@ def quet_va_cham_kieu_qm(image_bgr, kho_dap_an, ma_de_mac_dinh, d_p1=0.25, d_p3=
     diem_3 = round(dung_p3 * d_p3, 2)
     tong = round(diem_1 + diem_2 + diem_3, 2)
 
+    # Cảnh báo kỹ thuật nếu có
+    canh_bao = []
+    if not da_can_chinh:
+        canh_bao.append("Lệch góc")
+    if "?" in sbd:
+        canh_bao.append("SBD mờ")
+    if "?" in ma_de_doc or ma_de_doc not in kho_dap_an:
+        canh_bao.append("Mã đề lạ/mờ")
+
+    # Đóng dấu kết quả trực tiếp lên phiếu
     cv2.rectangle(color_img, (40, 20), (680, 125), (255, 255, 255), -1)
     cv2.rectangle(color_img, (40, 20), (680, 125), (0, 128, 0), 3)
-    cv2.putText(color_img, f"TONG DIEM: {tong} d  |  Ma de: {ma_de_dung}", (55, 65),
+    cv2.putText(color_img, f"DIEM: {tong} d  |  Ma de: {ma_de_dung}", (55, 65),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.95, (0, 0, 220), 3)
     cv2.putText(color_img, f"P1: {diem_1}d  |  P2: {diem_2}d  |  P3: {diem_3}d  |  SBD: {sbd}", (55, 108),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.72, (20, 20, 20), 2)
+
+    # Nén ảnh đã chấm xuống JPEG chuẩn nhẹ (~65KB) để chịu tải 1000+ bài
+    small_graded = cv2.resize(color_img, (720, 1020))
+    _, enc_jpg = cv2.imencode(".jpg", small_graded, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
 
     if tong >= 8.0:
         xep_loai = "Tốt (8.0 - 10)"
@@ -384,37 +427,46 @@ def quet_va_cham_kieu_qm(image_bgr, kho_dap_an, ma_de_mac_dinh, d_p1=0.25, d_p3=
         xep_loai = "Chưa đạt (< 5.0)"
 
     return {
-        "SBD": sbd, "MaDe": ma_de_dung,
-        "d1": diem_1, "d2": diem_2, "d3": diem_3, "tong": tong,
-        "xep_loai": xep_loai,
-        "tom_tat_loi": "; ".join(chi_tiet_loi) if chi_tiet_loi else "Đúng 100%",
-        "chi_tiet_loi_list": chi_tiet_loi,
-        "bang_doi_chieu": bang_doi_chieu,
-        "Anh": color_img,
-        "DaCanChinh": da_can_chinh
+        "id": f"{time.time()}_{sbd}",
+        "Số báo danh": sbd,
+        "Họ và tên": ho_ten,
+        "Lớp": lop,
+        "Mã đề": ma_de_dung,
+        "Điểm Phần I": diem_1,
+        "Điểm Phần II": diem_2,
+        "Điểm Phần III": diem_3,
+        "Tổng điểm": tong,
+        "Mức đánh giá (THCS)": xep_loai,
+        "Chi tiết câu sai": "; ".join(chi_tiet_loi) if chi_tiet_loi else "Đúng 100%",
+        "Trạng thái quét": "⚠️ " + ", ".join(canh_bao) if canh_bao else "✅ Chuẩn",
+        "_canh_bao": canh_bao,
+        "_cau_sai_ids": cau_sai_ids,
+        "_bang_doi_chieu": bang_doi_chieu,
+        "_loi_list": chi_tiet_loi,
+        "_graded_jpg": enc_jpg.tobytes()
     }
 
 # ==========================================
-# GIAO DIỆN CHÍNH (MÁY QUÉT CAMSCANNER + CHẤM QM)
+# GIAO DIỆN CHÍNH: QUÉT TRỰC TIẾP -> CHẤM LUÔN
 # ==========================================
 with st.sidebar:
-    st.header("📂 Quản lý Bài Chấm (QM)")
+    st.header("🏫 Quản lý Kỳ Thi")
     ds_ten_bai = list(st.session_state.danh_sach_bai_cham.keys())
-    bai_chon = st.selectbox("Chọn đợt kiểm tra:", options=ds_ten_bai, index=ds_ten_bai.index(st.session_state.bai_cham_hien_tai))
+    bai_chon = st.selectbox("Chọn kỳ / đợt kiểm tra:", options=ds_ten_bai, index=ds_ten_bai.index(st.session_state.bai_cham_hien_tai))
     st.session_state.bai_cham_hien_tai = bai_chon
 
-    ten_bai_moi = st.text_input("Tạo đợt kiểm tra mới:", placeholder="VD: Giữa kỳ 1 - Lớp 9A")
-    if st.button("➕ Tạo Đợt Chấm Mới", use_container_width=True):
+    ten_bai_moi = st.text_input("Tạo kỳ kiểm tra mới:", placeholder="VD: Khảo sát Toán 9")
+    if st.button("➕ Tạo Kỳ Thi Mới", use_container_width=True):
         if ten_bai_moi and ten_bai_moi not in st.session_state.danh_sach_bai_cham:
             st.session_state.danh_sach_bai_cham[ten_bai_moi] = {
-                "kho_dap_an": {}, "khay_anh_cho": [], "ket_qua_hs": [], "diem_p1": 0.25, "diem_p3": 0.50
+                "kho_dap_an": {}, "ds_thi_sinh": {}, "ket_qua_hs": [], "diem_p1": 0.25, "diem_p3": 0.50
             }
             st.session_state.bai_cham_hien_tai = ten_bai_moi
             st.rerun()
 
     st.divider()
     st.subheader("🎛️ Độ nhạy nhận diện chì")
-    do_nhay_to = st.slider("Mức độ đậm nét tô:", 0.35, 0.80, 0.52, 0.02)
+    do_nhay_to = st.slider("Ngưỡng đậm nét tô:", 0.35, 0.80, 0.52, 0.02)
 
     st.divider()
     st.subheader("📱 Kết nối nội bộ & Hệ thống")
@@ -429,198 +481,196 @@ with st.sidebar:
         tat_hoan_toan_phan_mem()
 
 du_lieu_bai = st.session_state.danh_sach_bai_cham[st.session_state.bai_cham_hien_tai]
+so_da_cham = len(du_lieu_bai["ket_qua_hs"])
 
-st.title(f"📱 Chấm Thi Trắc Nghiệm QM — {st.session_state.bai_cham_hien_tai}")
+st.title(f"📱 Quét & Chấm Trắc Nghiệm Trực Tiếp — {st.session_state.bai_cham_hien_tai}")
 
 tab1, tab2, tab3, tab4 = st.tabs([
-    "1️⃣ Đáp Án & Thang Điểm",
-    f"2️⃣ Máy Quét CamScanner ({len(du_lieu_bai['khay_anh_cho'])} bài chờ)",
-    "3️⃣ Báo Cáo Làn Điểm (THCS)",
-    "4️⃣ Đánh Giá Từng Học Sinh"
+    "1️⃣ Đáp Án & Danh Sách Thí Sinh",
+    f"2️⃣ Quét & Chấm Ngay ({so_da_cham} bài đã xong)",
+    "3️⃣ Báo Cáo Làn Điểm (THCS) & Phổ Điểm",
+    "4️⃣ Tra Cứu Từng Học Sinh"
 ])
 
 with tab1:
+    st.subheader("1. Cấu hình thang điểm")
     c1, c2 = st.columns(2)
     du_lieu_bai["diem_p1"] = c1.number_input("Điểm mỗi câu Phần I", value=du_lieu_bai["diem_p1"], step=0.05)
     du_lieu_bai["diem_p3"] = c2.number_input("Điểm mỗi câu Phần III", value=du_lieu_bai["diem_p3"], step=0.05)
 
     st.divider()
-    st.subheader("Nhập đáp án hàng loạt từ Excel")
-    col_ex1, col_ex2 = st.columns([1, 2])
-    with col_ex1:
+    col_da, col_ts = st.columns(2)
+    with col_da:
+        st.subheader("2. Nạp kho Đáp án (Bắt buộc trước khi quét)")
         st.download_button(
             label="📥 Tải File Excel Đáp Án Mẫu",
             data=tao_file_excel_dap_an_mau(),
-            file_name="Mau_Dap_An_QM_PhuTho.xlsx",
+            file_name="Mau_Dap_An_Nhieu_Ma_De.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         )
-    with col_ex2:
-        f_excel = st.file_uploader("Tải lên file Excel đáp án (.xlsx)", type=["xlsx"])
-        if f_excel:
+        f_excel_da = st.file_uploader("Tải lên Excel Đáp Án (.xlsx)", type=["xlsx"], key="up_da")
+        if f_excel_da:
             try:
-                kho_moi = doc_excel_dap_an(f_excel)
+                kho_moi = doc_excel_dap_an(f_excel_da)
                 du_lieu_bai["kho_dap_an"].update(kho_moi)
-                st.success(f"Đã nạp **{len(kho_moi)} mã đề**: {', '.join(kho_moi.keys())}")
+                st.success(f"✅ Đã nạp **{len(kho_moi)} mã đề**: {', '.join(kho_moi.keys())}")
             except Exception as e:
-                st.error(f"Lỗi đọc Excel: {e}")
+                st.error(f"Lỗi đọc file đáp án: {e}")
 
-    with st.expander("Nhập / Sửa nhanh đáp án 1 mã đề"):
-        md_tay = st.text_input("Mã đề (4 số)", value="0101")
-        p1_tay = st.text_input("40 câu Phần I (VD: ABCD...)", value="ABCD" * 10)
-        cols_p2 = st.columns(8)
-        p2_tay = {i+1: list(cols_p2[i].text_input(f"P2-C{i+1}", value="ĐSĐS", max_chars=4, key=f"p2_{i}").upper()) for i in range(8)}
-        cols_p3 = st.columns(6)
-        mau_p3 = ["-1,5", "12,5", "0,75", "2026", "-12", "100"]
-        p3_tay = {i+1: cols_p3[i].text_input(f"P3-C{i+1}", value=mau_p3[i], max_chars=4, key=f"p3_{i}") for i in range(6)}
+        if du_lieu_bai["kho_dap_an"]:
+            st.info(f"📚 Đã sẵn sàng **{len(du_lieu_bai['kho_dap_an'])} mã đề**: {', '.join(du_lieu_bai['kho_dap_an'].keys())}")
 
-        if st.button("💾 Lưu Đáp Án Này", type="primary"):
-            du_lieu_bai["kho_dap_an"][md_tay] = {
-                "Phan1": {i+1: p1_tay[i].upper() for i in range(min(40, len(p1_tay)))},
-                "Phan2": p2_tay,
-                "Phan3": p3_tay
-            }
-            st.success(f"Đã lưu mã đề {md_tay}!")
+    with col_ts:
+        st.subheader("3. Nạp Danh sách Thí sinh (Tùy chọn)")
+        st.download_button(
+            label="📥 Tải File Excel Danh Sách Thí Sinh Mẫu",
+            data=tao_file_excel_thi_sinh_mau(),
+            file_name="Mau_Danh_Sach_Thi_Sinh.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+        f_excel_ts = st.file_uploader("Tải lên Excel Danh sách thí sinh (.xlsx)", type=["xlsx"], key="up_ts")
+        if f_excel_ts:
+            try:
+                ts_moi = doc_excel_thi_sinh(f_excel_ts)
+                du_lieu_bai["ds_thi_sinh"].update(ts_moi)
+                st.success(f"✅ Đã nạp **{len(ts_moi)} thí sinh**!")
+            except Exception as e:
+                st.error(f"Lỗi đọc danh sách thí sinh: {e}")
 
-    if du_lieu_bai["kho_dap_an"]:
-        st.info(f"Các mã đề đã sẵn sàng quét: **{', '.join(du_lieu_bai['kho_dap_an'].keys())}**")
+        if du_lieu_bai["ds_thi_sinh"]:
+            st.info(f"🧑‍🎓 Đã có dữ liệu của **{len(du_lieu_bai['ds_thi_sinh'])} thí sinh**.")
 
 with tab2:
-    st.subheader("Bước 1: Chụp 1 chạm chuẩn CamScanner (Tự cắt viền giấy, khử bóng & lưu vào Khay Chờ)")
-    st.caption("💡 Mẹo quét nét như CamScanner: Đặt tờ phiếu trên mặt bàn tối màu hơn tờ giấy, để lọt trọn vẹn 4 mép giấy vào khung hình rồi bấm chụp. Bấm biểu tượng 🔄 trên góc camera để chuyển sang Camera Sau.")
-
-    che_do_chup = st.radio(
-        "Chọn chế độ đưa phiếu vào:",
-        ["📸 Chụp 1 chạm trực tiếp (Khuyên dùng - Bấm chụp là tự động Scan & Lưu ngay)", "📁 Chụp bằng Camera gốc điện thoại / Chọn nhiều ảnh có sẵn"],
-        horizontal=True
-    )
-
-    if che_do_chup == "📸 Chụp 1 chạm trực tiếp (Khuyên dùng - Bấm chụp là tự động Scan & Lưu ngay)":
-        cam_photo = st.camera_input("Căn 4 mép tờ phiếu lọt vào khung hình và bấm nút Chụp")
-        if cam_photo is not None:
-            raw_bytes = cam_photo.getvalue()
-            photo_hash = str(hash(raw_bytes))
-            if photo_hash != st.session_state.last_cam_hash:
-                st.session_state.last_cam_hash = photo_hash
-                img = Image.open(io.BytesIO(raw_bytes))
-                img_bgr = cv2.cvtColor(np.array(img.convert("RGB")), cv2.COLOR_RGB2BGR)
-                info_scan = doc_nhanh_sbd_made_va_scan(img_bgr, do_nhay=do_nhay_to)
-                du_lieu_bai["khay_anh_cho"].append({
-                    "id": f"{time.time()}_{photo_hash}",
-                    "SBD": info_scan["SBD"],
-                    "MaDe": info_scan["MaDe"],
-                    "DaCanChinh": info_scan["DaCanChinh"],
-                    "AnhScan": info_scan["AnhScan"],
-                    "bytes": raw_bytes
-                })
-                st.toast(f"✅ Đã scan xong phiếu SBD {info_scan['SBD']}! Bấm 'Clear photo' để chụp tờ tiếp theo.")
-                st.rerun()
+    if not du_lieu_bai["kho_dap_an"]:
+        st.error("⚠️ Thầy/cô vui lòng sang **Tab 1** nạp file Excel Đáp án trước khi mở máy quét!")
     else:
-        with st.form("form_nap_nhieu_anh", clear_on_submit=True):
-            up_files = st.file_uploader(
-                "Bấm 'Browse files' -> Chọn 'Chụp ảnh / Camera' hoặc chọn nhiều ảnh phiếu cùng lúc",
-                type=["jpg", "jpeg", "png"],
-                accept_multiple_files=True
-            )
-            if st.form_submit_button("➕ Scan & Lưu Các Phiếu Vừa Chọn Vào Khay Chờ", type="primary", use_container_width=True) and up_files:
-                for f in up_files:
-                    file_bytes = f.read()
-                    img = Image.open(io.BytesIO(file_bytes))
-                    img_bgr = cv2.cvtColor(np.array(img.convert("RGB")), cv2.COLOR_RGB2BGR)
-                    info_scan = doc_nhanh_sbd_made_va_scan(img_bgr, do_nhay=do_nhay_to)
-                    du_lieu_bai["khay_anh_cho"].append({
-                        "id": f"{time.time()}_{f.name}",
-                        "SBD": info_scan["SBD"],
-                        "MaDe": info_scan["MaDe"],
-                        "DaCanChinh": info_scan["DaCanChinh"],
-                        "AnhScan": info_scan["AnhScan"],
-                        "bytes": file_bytes
-                    })
-                st.success(f"Đã scan và lưu **{len(up_files)} bài** vào khay chờ!")
-                st.rerun()
+        st.subheader("Quét trực tiếp trên phần mềm — Bấm chụp là chấm điểm ngay lập tức")
+        
+        che_do_quet = st.radio(
+            "Chọn cách quét:",
+            [
+                "📸 Quét Camera trực tiếp trên phần mềm (Bấm chụp -> Chấm điểm & Lưu ngay)",
+                "📄 Nạp file PDF / Nhiều ảnh đã quét từ máy (Chấm tự động hàng loạt)"
+            ],
+            horizontal=True
+        )
 
-    st.divider()
-    so_bai_cho = len(du_lieu_bai["khay_anh_cho"])
-    st.subheader(f"Bước 2: Danh sách bài đã Scan trong Khay Chờ ({so_bai_cho} bài)")
-
-    if so_bai_cho > 0:
-        col_btn1, col_btn2 = st.columns([2, 1])
-        with col_btn1:
-            if st.button(f"🚀 HOÀN TẤT CHỤP & BẮT ĐẦU CHẤM TẤT CẢ ({so_bai_cho} BÀI)", type="primary", use_container_width=True):
-                if not du_lieu_bai["kho_dap_an"]:
-                    st.error("⚠️ Chưa có đáp án! Vui lòng sang Tab 1 tải file Excel đáp án trước khi bấm Hoàn tất chấm.")
-                else:
-                    ds_ma_de = list(du_lieu_bai["kho_dap_an"].keys())
-                    progress_bar = st.progress(0)
-                    for idx_b, item in enumerate(du_lieu_bai["khay_anh_cho"]):
-                        img = Image.open(io.BytesIO(item["bytes"]))
+        if che_do_quet == "📸 Quét Camera trực tiếp trên phần mềm (Bấm chụp -> Chấm điểm & Lưu ngay)":
+            col_cam, col_res_now = st.columns([1.15, 1])
+            with col_cam:
+                st.caption("Căn 4 mép tờ phiếu lọt vào khung hình rồi bấm nút Chụp (Bấm 🔄 trên góc camera để chuyển Camera Sau):")
+                cam_photo = st.camera_input("Khung quét phiếu trắc nghiệm")
+                if cam_photo is not None:
+                    raw_bytes = cam_photo.getvalue()
+                    photo_hash = hashlib.md5(raw_bytes).hexdigest()
+                    if photo_hash != st.session_state.last_cam_hash:
+                        st.session_state.last_cam_hash = photo_hash
+                        img = Image.open(io.BytesIO(raw_bytes))
                         img_bgr = cv2.cvtColor(np.array(img.convert("RGB")), cv2.COLOR_RGB2BGR)
-                        kq = quet_va_cham_kieu_qm(
-                            img_bgr, du_lieu_bai["kho_dap_an"], ds_ma_de[0],
+                        kq = quet_va_cham_truc_tiep_1_buoc(
+                            img_bgr, du_lieu_bai["kho_dap_an"], du_lieu_bai["ds_thi_sinh"],
                             du_lieu_bai["diem_p1"], du_lieu_bai["diem_p3"], do_nhay_to
                         )
-                        du_lieu_bai["ket_qua_hs"].append({
-                            "Số báo danh": item["SBD"],
-                            "Họ và tên": f"Học sinh {item['SBD']}",
-                            "Mã đề": kq["MaDe"],
-                            "Điểm Phần I": kq["d1"],
-                            "Điểm Phần II": kq["d2"],
-                            "Điểm Phần III": kq["d3"],
-                            "Tổng điểm": kq["tong"],
-                            "Mức đánh giá (THCS)": kq["xep_loai"],
-                            "Chi tiết câu sai": kq["tom_tat_loi"],
-                            "_bang_doi_chieu": kq["bang_doi_chieu"],
-                            "_loi_list": kq["chi_tiet_loi_list"],
-                            "_anh_da_cham": kq["Anh"]
-                        })
-                        progress_bar.progress((idx_b + 1) / so_bai_cho)
+                        du_lieu_bai["ket_qua_hs"].append(kq)
+                        st.session_state.bai_vua_cham = kq
+                        st.toast(f"✅ Đã chấm xong SBD {kq['Số báo danh']}: {kq['Tổng điểm']} điểm!")
+                        st.rerun()
 
-                    du_lieu_bai["khay_anh_cho"] = []
-                    st.success("🎉 Đã chấm xong toàn bộ bài thi! Mời thầy/cô sang Tab 3 và Tab 4 để xem kết quả.")
-                    time.sleep(1.2)
+            with col_res_now:
+                st.write("#### ⚡ Kết quả bài vừa quét xong:")
+                bai_moi_nhat = st.session_state.bai_vua_cham
+                if bai_moi_nhat is not None:
+                    st.metric(
+                        label=f"SBD: {bai_moi_nhat['Số báo danh']} | Mã đề: {bai_moi_nhat['Mã đề']}",
+                        value=f"{bai_moi_nhat['Tổng điểm']} điểm",
+                        delta=bai_moi_nhat['Mức đánh giá (THCS)']
+                    )
+                    st.image(bai_moi_nhat["_graded_jpg"], caption="Xanh: Đúng | Đỏ: Sai | Vàng: Đáp án đúng", use_container_width=True)
+                    if st.button("🗑️ Xóa bài vừa chụp này (nếu chụp lỗi)", use_container_width=True):
+                        if du_lieu_bai["ket_qua_hs"] and du_lieu_bai["ket_qua_hs"][-1]["id"] == bai_moi_nhat["id"]:
+                            du_lieu_bai["ket_qua_hs"].pop()
+                        st.session_state.bai_vua_cham = None
+                        st.rerun()
+                else:
+                    st.info("Đưa phiếu vào khung camera bên trái và bấm **Take Photo** — điểm số và phiếu đã chấm sẽ hiện ngay tại đây!")
+
+        else:
+            st.caption("Hỗ trợ tải lên file **PDF nhiều trang** (từ ứng dụng scan điện thoại) hoặc chọn **nhiều ảnh cùng lúc** — phần mềm tự động tách từng trang và chấm điểm ngay:")
+            with st.form("form_cham_pdf_anh", clear_on_submit=True):
+                up_files = st.file_uploader(
+                    "Chọn file PDF (nhiều trang) hoặc nhiều ảnh phiếu (.pdf, .jpg, .png)",
+                    type=["pdf", "jpg", "jpeg", "png"],
+                    accept_multiple_files=True
+                )
+                if st.form_submit_button("⚡ QUÉT & CHẤM ĐIỂM NGAY LẬP TỨC", type="primary", use_container_width=True) and up_files:
+                    p_bar = st.progress(0)
+                    txt_st = st.empty()
+                    danh_sach_anh_bgr = []
+
+                    # Tách trang nếu là PDF, giữ nguyên nếu là ảnh
+                    for f in up_files:
+                        raw_b = f.read()
+                        f_hash = hashlib.md5(raw_b).hexdigest()
+                        if f_hash in st.session_state.processed_hashes:
+                            continue
+                        st.session_state.processed_hashes.add(f_hash)
+
+                        if f.name.lower().endswith(".pdf"):
+                            doc = fitz.open(stream=raw_b, filetype="pdf")
+                            for page in doc:
+                                pix = page.get_pixmap(dpi=150)
+                                img_np = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+                                if pix.n == 4:
+                                    img_bgr = cv2.cvtColor(img_np, cv2.COLOR_RGBA2BGR)
+                                else:
+                                    img_bgr = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
+                                danh_sach_anh_bgr.append(img_bgr)
+                        else:
+                            img = Image.open(io.BytesIO(raw_b))
+                            img_bgr = cv2.cvtColor(np.array(img.convert("RGB")), cv2.COLOR_RGB2BGR)
+                            danh_sach_anh_bgr.append(img_bgr)
+
+                    tong_trang = len(danh_sach_anh_bgr)
+                    for idx_p, img_bgr in enumerate(danh_sach_anh_bgr):
+                        kq = quet_va_cham_truc_tiep_1_buoc(
+                            img_bgr, du_lieu_bai["kho_dap_an"], du_lieu_bai["ds_thi_sinh"],
+                            du_lieu_bai["diem_p1"], du_lieu_bai["diem_p3"], do_nhay_to
+                        )
+                        du_lieu_bai["ket_qua_hs"].append(kq)
+                        st.session_state.bai_vua_cham = kq
+                        if idx_p % 5 == 0 or idx_p == tong_trang - 1:
+                            p_bar.progress((idx_p + 1) / max(1, tong_trang))
+                            txt_st.text(f"Đang quét & chấm bài {idx_p + 1}/{tong_trang}...")
+
+                    st.success(f"🎉 Đã quét và chấm xong **{tong_trang} bài thi**!")
+                    time.sleep(1)
                     st.rerun()
 
-        with col_btn2:
-            if st.button("🗑️ Xóa toàn bộ khay chờ", use_container_width=True):
-                du_lieu_bai["khay_anh_cho"] = []
-                st.rerun()
-
-        st.caption("Bản xem trước sau khi đã tự động cắt viền giấy & làm trắng nền kiểu CamScanner. Nếu bài nào bị lỗi, bấm **Xóa bài này** để chụp bổ sung:")
-        cols_grid = st.columns(3)
-        bai_can_xoa = None
-        for i, item in enumerate(du_lieu_bai["khay_anh_cho"]):
-            with cols_grid[i % 3]:
-                st.image(item["AnhScan"], channels="BGR", use_container_width=True)
-                trang_thai = "✅ Căn viền chuẩn" if item["DaCanChinh"] else "⚠️ Lệch viền (Nên chụp lại)"
-                st.write(f"**Bài #{i+1}** | {trang_thai}")
-                new_sbd = st.text_input("SBD nhận diện:", value=item["SBD"], key=f"edit_sbd_{item['id']}")
-                du_lieu_bai["khay_anh_cho"][i]["SBD"] = new_sbd
-                st.caption(f"Mã đề đọc được: `{item['MaDe']}`")
-
-                if st.button(f"❌ Xóa bài #{i+1} để chụp lại", key=f"del_{item['id']}", use_container_width=True):
-                    bai_can_xoa = i
-
-        if bai_can_xoa is not None:
-            du_lieu_bai["khay_anh_cho"].pop(bai_can_xoa)
-            st.rerun()
-    else:
-        st.info("Khay chờ đang trống. Hãy chụp từng phiếu ở Bước 1, bản scan làm nét sẽ hiện ngay tại đây để kiểm tra trước khi bấm **Hoàn tất chụp & Bắt đầu chấm**.")
+        # Bảng danh sách các bài vừa chấm ngay bên dưới để kiểm soát nhanh
+        if du_lieu_bai["ket_qua_hs"]:
+            st.divider()
+            st.subheader(f"📋 Danh sách {len(du_lieu_bai['ket_qua_hs'])} bài đã chấm (Tự động cập nhật)")
+            df_live = pd.DataFrame(du_lieu_bai["ket_qua_hs"])
+            cols_show = ["Số báo danh", "Họ và tên", "Lớp", "Mã đề", "Điểm Phần I", "Điểm Phần II", "Điểm Phần III", "Tổng điểm", "Trạng thái quét"]
+            st.dataframe(df_live[cols_show].iloc[::-1], use_container_width=True, height=280)
 
 with tab3:
-    st.subheader("📊 Báo cáo làn điểm đánh giá cấp THCS (Thông tư 22)")
+    st.subheader("📊 Báo cáo làn điểm đánh giá cấp THCS (Thông tư 22) & Phân tích câu sai")
     ds_kq = du_lieu_bai["ket_qua_hs"]
     if ds_kq:
         df_full = pd.DataFrame(ds_kq)
-        cols_drop = [c for c in ["_bang_doi_chieu", "_loi_list", "_anh_da_cham"] if c in df_full.columns]
+        cols_drop = [c for c in ["id", "_bang_doi_chieu", "_loi_list", "_graded_jpg", "_cau_sai_ids", "_canh_bao"] if c in df_full.columns]
         df_show = df_full.drop(columns=cols_drop)
         tong_hs = len(df_show)
 
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Tổng số bài đã chấm", tong_hs)
         c2.metric("Điểm trung bình", round(df_show["Tổng điểm"].mean(), 2))
-        c3.metric("Cao nhất", df_show["Tổng điểm"].max())
-        c4.metric("Thấp nhất", df_show["Tổng điểm"].min())
+        c3.metric("Điểm cao nhất", df_show["Tổng điểm"].max())
+        c4.metric("Điểm thấp nhất", df_show["Tổng điểm"].min())
 
         st.divider()
+        st.write("### 1. Thống kê làn điểm đánh giá cấp THCS (Thông tư 22)")
         cac_muc_thcs = ["Tốt (8.0 - 10)", "Khá (6.5 - < 8.0)", "Đạt (5.0 - < 6.5)", "Chưa đạt (< 5.0)"]
         du_lieu_lan = []
         for muc in cac_muc_thcs:
@@ -644,63 +694,114 @@ with tab3:
                                       index=["Tốt", "Khá", "Đạt", "Chưa đạt"]))
 
         st.divider()
+        st.write("### 2. Top 10 câu hỏi học sinh làm sai nhiều nhất")
+        dem_cau_sai = {}
+        for r in ds_kq:
+            for cid in r.get("_cau_sai_ids", []):
+                dem_cau_sai[cid] = dem_cau_sai.get(cid, 0) + 1
+        if dem_cau_sai:
+            top_sai = sorted(dem_cau_sai.items(), key=lambda x: x[1], reverse=True)[:10]
+            df_top_sai = pd.DataFrame([
+                {"Câu hỏi": k, "Số HS làm sai": v, "Tỷ lệ sai (%)": f"{round((v / tong_hs) * 100, 1)}%"}
+                for k, v in top_sai
+            ])
+            st.table(df_top_sai)
+        else:
+            st.success("Tất cả học sinh đều làm đúng 100%!")
+
+        st.divider()
+        st.write("### 3. Bảng điểm tổng hợp toàn bộ thí sinh")
         st.dataframe(df_show, use_container_width=True)
 
         buf = io.BytesIO()
         with pd.ExcelWriter(buf, engine="openpyxl") as writer:
             df_show.to_excel(writer, index=False, sheet_name="BangDiemChiTiet")
             df_lan.to_excel(writer, index=False, sheet_name="ThongKeLanDiem_THCS")
+            if dem_cau_sai:
+                df_top_sai.to_excel(writer, index=False, sheet_name="ThongKeCauSaiNhieu")
 
         col_dl, col_clr = st.columns([2, 1])
         with col_dl:
             st.download_button(
-                label="📥 Xuất File Excel Tổng Kết (Điểm + Làn điểm THCS)",
+                label="📥 Xuất File Excel Báo Cáo Toàn Trường (Điểm + Làn điểm THCS + Câu sai)",
                 data=buf.getvalue(),
-                file_name=f"KetQua_{st.session_state.bai_cham_hien_tai}.xlsx",
+                file_name=f"BaoCao_{st.session_state.bai_cham_hien_tai}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary",
                 use_container_width=True
             )
         with col_clr:
-            if st.button("🗑️ Xóa kết quả đợt này", use_container_width=True):
+            if st.button("🗑️ Xóa toàn bộ kết quả kỳ thi này", use_container_width=True):
                 du_lieu_bai["ket_qua_hs"] = []
+                st.session_state.bai_vua_cham = None
+                st.session_state.processed_hashes.clear()
                 st.rerun()
     else:
-        st.info("Chưa có bài làm nào được chấm. Hãy chụp bài ở Tab 2 và bấm **Hoàn tất chụp & Bắt đầu chấm**.")
+        st.info("Chưa có bài làm nào được chấm.")
 
 with tab4:
-    st.subheader("🧑‍🎓 Đánh giá chi tiết từng học sinh & Lỗi sai từng câu")
+    st.subheader("🧑‍🎓 Tra cứu, Sửa SBD & Đánh giá chi tiết từng học sinh")
     ds_kq = du_lieu_bai["ket_qua_hs"]
     if ds_kq:
-        ds_chon = [f"{i+1}. SBD: {r['Số báo danh']} - {r['Họ và tên']} ({r['Tổng điểm']} đ)" for i, r in enumerate(ds_kq)]
-        chon = st.selectbox("Chọn học sinh:", options=ds_chon)
-        hs = ds_kq[ds_chon.index(chon)]
+        tu_khoa = st.text_input("🔍 Nhập Số báo danh, Họ tên hoặc chữ '⚠️' để lọc các bài có cảnh báo quét:", placeholder="VD: 000000101 hoặc ⚠️")
+        ds_loc = [
+            (i, r) for i, r in enumerate(ds_kq)
+            if not tu_khoa or tu_khoa.lower() in r["Số báo danh"].lower() or tu_khoa.lower() in r["Họ và tên"].lower() or tu_khoa in r["Trạng thái quét"]
+        ]
+        if not ds_loc:
+            st.warning("Không tìm thấy học sinh phù hợp.")
+        else:
+            ds_chon = [f"{i+1}. SBD: {r['Số báo danh']} - {r['Họ và tên']} ({r['Tổng điểm']} đ) [{r['Trạng thái quét']}]" for i, r in ds_loc]
+            chon = st.selectbox("Chọn học sinh:", options=ds_chon)
+            idx_hs = ds_loc[ds_chon.index(chon)][0]
+            hs = ds_kq[idx_hs]
 
-        k1, k2, k3, k4, k5 = st.columns(5)
-        k1.metric("Tổng điểm", f"{hs['Tổng điểm']} đ")
-        k2.metric("Xếp loại", hs["Mức đánh giá (THCS)"].split(" ")[0])
-        k3.metric("Phần I", f"{hs['Điểm Phần I']} đ")
-        k4.metric("Phần II", f"{hs['Điểm Phần II']} đ")
-        k5.metric("Phần III", f"{hs['Điểm Phần III']} đ")
+            # Cho phép sửa nhanh SBD / Họ tên hoặc xóa bài lỗi ngay tại đây
+            col_edit1, col_edit2, col_edit3 = st.columns([1.2, 1.5, 1])
+            with col_edit1:
+                sbd_sua = st.text_input("Sửa SBD (nếu tô mờ):", value=hs["Số báo danh"], key=f"fix_sbd_{hs['id']}")
+                if sbd_sua != hs["Số báo danh"]:
+                    du_lieu_bai["ket_qua_hs"][idx_hs]["Số báo danh"] = sbd_sua
+                    if sbd_sua in du_lieu_bai["ds_thi_sinh"]:
+                        du_lieu_bai["ket_qua_hs"][idx_hs]["Họ và tên"] = du_lieu_bai["ds_thi_sinh"][sbd_sua]["HoTen"]
+                        du_lieu_bai["ket_qua_hs"][idx_hs]["Lớp"] = du_lieu_bai["ds_thi_sinh"][sbd_sua]["Lop"]
+                    st.rerun()
+            with col_edit2:
+                ten_sua = st.text_input("Họ và tên:", value=hs["Họ và tên"], key=f"fix_ten_{hs['id']}")
+                if ten_sua != hs["Họ và tên"]:
+                    du_lieu_bai["ket_qua_hs"][idx_hs]["Họ và tên"] = ten_sua
+            with col_edit3:
+                st.write("")
+                st.write("")
+                if st.button("❌ Xóa bài làm này để quét lại", key=f"del_hs_{hs['id']}", use_container_width=True):
+                    du_lieu_bai["ket_qua_hs"].pop(idx_hs)
+                    st.rerun()
 
-        st.divider()
-        col_img_hs, col_l, col_r = st.columns([1.1, 1, 1.2])
-        with col_img_hs:
-            if "_anh_da_cham" in hs:
-                st.image(hs["_anh_da_cham"], caption="Phiếu bài làm (Xanh: Đúng | Đỏ: Sai | Vàng: Đáp án)", channels="BGR")
-        with col_l:
-            st.write("#### ❌ Các câu làm sai cần khắc phục")
-            if hs["_loi_list"]:
-                for idx_l, loi in enumerate(hs["_loi_list"], 1):
-                    st.error(f"**{idx_l}.** {loi}")
-            else:
-                st.success("🎉 Học sinh làm đúng 100% bài thi!")
+            k1, k2, k3, k4, k5 = st.columns(5)
+            k1.metric("Tổng điểm", f"{hs['Tổng điểm']} đ")
+            k2.metric("Xếp loại", hs["Mức đánh giá (THCS)"].split(" ")[0])
+            k3.metric("Phần I", f"{hs['Điểm Phần I']} đ")
+            k4.metric("Phần II", f"{hs['Điểm Phần II']} đ")
+            k5.metric("Phần III", f"{hs['Điểm Phần III']} đ")
 
-        with col_r:
-            st.write("#### 📋 Bảng đối chiếu đáp án từng câu")
-            df_dc = pd.DataFrame(hs["_bang_doi_chieu"])
-            if st.checkbox("Chỉ hiện câu sai / thiếu ý", value=True):
-                df_dc = df_dc[~df_dc["Kết quả"].str.contains("✅")]
-            st.dataframe(df_dc, use_container_width=True, height=420)
+            st.divider()
+            col_img_hs, col_l, col_r = st.columns([1.1, 1, 1.2])
+            with col_img_hs:
+                if "_graded_jpg" in hs:
+                    st.image(hs["_graded_jpg"], caption="Phiếu bài làm (Xanh: Đúng | Đỏ: Sai | Vàng: Đáp án)", use_container_width=True)
+            with col_l:
+                st.write("#### ❌ Các câu làm sai cần khắc phục")
+                if hs["_loi_list"]:
+                    for idx_l, loi in enumerate(hs["_loi_list"], 1):
+                        st.error(f"**{idx_l}.** {loi}")
+                else:
+                    st.success("🎉 Học sinh làm đúng 100% bài thi!")
+
+            with col_r:
+                st.write("#### 📋 Bảng đối chiếu đáp án từng câu")
+                df_dc = pd.DataFrame(hs["_bang_doi_chieu"])
+                if st.checkbox("Chỉ hiện câu sai / thiếu ý", value=True):
+                    df_dc = df_dc[~df_dc["Kết quả"].str.contains("✅")]
+                st.dataframe(df_dc, use_container_width=True, height=420)
     else:
         st.info("Chưa có dữ liệu học sinh.")
